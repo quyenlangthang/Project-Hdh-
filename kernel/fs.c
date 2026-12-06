@@ -797,3 +797,17 @@ nameiparent(char *path, char *name)
 
   return namex(path, 1, name);
 }
+int
+freeinodes(void)
+{
+  struct inode *ip;
+  int count = 0;
+
+  acquire(&itable.lock);
+  for (ip = &itable.inode[0]; ip < &itable.inode[NINODE]; ip++) {
+    if (ip->ref == 0)
+      count++;
+  }
+  release(&itable.lock);
+  return count;
+}

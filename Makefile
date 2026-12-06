@@ -158,6 +158,7 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_sync\
     $U/_procfs_test\
+	$U/_projecttests\
 	$U/_procstress\
 	$U/_ps\
 	$U/_top

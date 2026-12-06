@@ -485,7 +485,7 @@ procfs_read_uptime(int user_dst, uint64 dst, uint off, uint n)
 static int
 procfs_read_meminfo(int user_dst, uint64 dst, uint off, uint n)
 {
-  char buf[128];
+  char buf[256];
   uint64 total_b = PHYSTOP - KERNBASE;
   uint64 free_b = freemem();
   int len = 0;
@@ -508,7 +508,20 @@ procfs_read_meminfo(int user_dst, uint64 dst, uint off, uint n)
   buf[len++] = 'B';
   buf[len++] = '\n';
   buf[len] = '\0';
+  // Ghi FreePages
+  char *str3 = "FreePages: ";
+  while (*str3)
+    buf[len++] = *str3++;
+  len += procfs_itoa(buf + len, free_b / PGSIZE);
+  buf[len++] = '\n';
 
+  // Ghi FreeInodes
+  char *str4 = "FreeInodes: ";
+  while (*str4)
+    buf[len++] = *str4++;
+  len += procfs_itoa(buf + len, freeinodes());
+  buf[len++] = '\n';
+  buf[len] = '\0';
   if (off >= len)
     return 0;
 
