@@ -14,6 +14,44 @@ assert_test(int condition, char *test_name)
   }
 }
 
+static void
+pid_to_str(int pid, char *out)
+{
+  char digits[16];
+  int d = 0, pos = 0;
+
+  if (pid <= 0) {
+    out[0] = '0';
+    out[1] = '\0';
+    return;
+  }
+  while (pid > 0 && d < (int)sizeof(digits)) {
+    digits[d++] = '0' + (pid % 10);
+    pid /= 10;
+  }
+  while (d > 0)
+    out[pos++] = digits[--d];
+  out[pos] = '\0';
+}
+
+static void
+build_proc_entry_path(int pid, const char *entry, char *out)
+{
+  const char *prefix = "/proc/";
+  char pid_str[16];
+  int pos = 0;
+
+  while (*prefix)
+    out[pos++] = *prefix++;
+  pid_to_str(pid, pid_str);
+  for (int i = 0; pid_str[i]; i++)
+    out[pos++] = pid_str[i];
+  out[pos++] = '/';
+  while (*entry)
+    out[pos++] = *entry++;
+  out[pos] = '\0';
+}
+
 // Kiểm thử đọc nội dung file bất kỳ trong /proc
 void
 test_read_file(char *path, char *test_name)
@@ -130,18 +168,8 @@ test_proc_maps(void)
   char buf_after[512];
   int pid = getpid();
 
-  // Tạo đường dẫn "/proc/<pid>/maps" cho tiến trình hiện tại
-  int pos = 0;
-  const char *p1 = "/proc/";
-  const char *p2 = "/maps";
-  while (*p1)
-    path[pos++] = *p1++;
-  if (pid >= 10)
-    path[pos++] = '0' + (pid / 10);
-  path[pos++] = '0' + (pid % 10);
-  while (*p2)
-    path[pos++] = *p2++;
-  path[pos] = '\0';
+  // Tạo đường dẫn "/proc/<pid>/maps" cho tiến trình hiện tại (hỗ trợ mọi PID nhiều chữ số)
+  build_proc_entry_path(pid, "maps", path);
 
   // 1. Kiểm tra đọc /proc/<pid>/maps trước khi cấp phát thêm bộ nhớ
   int fd = open(path, O_RDONLY);
@@ -351,15 +379,7 @@ test_dynamic_proc_listing(void)
 
   // Chuyển số PID của con thành chuỗi
   char pid_str[16];
-  int n = pid, i = 0, j = 0;
-  char tmp[16];
-  while (n > 0) {
-    tmp[i++] = (n % 10) + '0';
-    n /= 10;
-  }
-  while (i > 0)
-    pid_str[j++] = tmp[--i];
-  pid_str[j] = '\0';
+  pid_to_str(pid, pid_str);
 
   // Bước 1: Khi tiến trình con đang chạy (state != UNUSED), quét /proc PHẢI thấy thư mục PID
   int fd = open("/proc", O_RDONLY);
@@ -397,34 +417,6 @@ test_dynamic_proc_listing(void)
   int dynamic_ok =
     (found_child_while_running == 1) && (found_child_after_exit == 0);
   assert_test(dynamic_ok, "Sinh danh sach dong /proc theo p->state != UNUSED");
-}
-
-static void
-build_proc_entry_path(int pid, const char *entry, char *out)
-{
-  const char *prefix = "/proc/";
-  char digits[16];
-  int d = 0, pos = 0;
-
-  while (*prefix)
-    out[pos++] = *prefix++;
-
-  if (pid == 0) {
-    digits[d++] = '0';
-  } else {
-    int tmp = pid;
-    while (tmp > 0 && d < (int)sizeof(digits)) {
-      digits[d++] = '0' + (tmp % 10);
-      tmp /= 10;
-    }
-  }
-  while (d > 0)
-    out[pos++] = digits[--d];
-
-  out[pos++] = '/';
-  while (*entry)
-    out[pos++] = *entry++;
-  out[pos] = '\0';
 }
 
 static int
@@ -715,6 +707,312 @@ test_proc_nice(void)
               "Bo lap lich scheduler uu tien tien trinh co nice thap");
 }
 
+static int
+contains_substr(const char *hay, const char *needle)
+{
+  int nlen = strlen(needle);
+  if (nlen == 0)
+    return 1;
+  for (int i = 0; hay[i] != '\0'; i++) {
+    int j = 0;
+    while (j < nlen && hay[i + j] == needle[j])
+      j++;
+    if (j == nlen)
+      return 1;
+  }
+  return 0;
+}
+
+static int
+is_all_digits_str(const char *s)
+{
+  if (*s == '\0')
+    return 0;
+  while (*s) {
+    if (*s < '0' || *s > '9')
+      return 0;
+    s++;
+  }
+  return 1;
+}
+
+static int
+is_valid_proc_entry(const char *name)
+{
+  if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+      strcmp(name, "uptime") == 0 || strcmp(name, "meminfo") == 0 ||
+      strcmp(name, "processes") == 0) {
+    return 1;
+  }
+  return is_all_digits_str(name) && atoi(name) > 0;
+}
+
+// Chạy lệnh user-space (vd: ls /proc, cat /proc/...) và thu toàn bộ stdout
+static int
+run_cmd_capture(const char *prog, char *argv[], char *out, int max)
+{
+  int pfd[2];
+  if (pipe(pfd) < 0)
+    return -1;
+
+  int pid = fork();
+  if (pid < 0) {
+    close(pfd[0]);
+    close(pfd[1]);
+    return -1;
+  }
+
+  if (pid == 0) {
+    close(pfd[0]);
+    close(1);
+    if (dup(pfd[1]) != 1)
+      exit(1);
+    close(pfd[1]);
+    exec(prog, argv);
+    exit(1);
+  }
+
+  close(pfd[1]);
+  int total = 0;
+  while (total < max - 1) {
+    int n = read(pfd[0], out + total, max - 1 - total);
+    if (n <= 0)
+      break;
+    total += n;
+  }
+  out[total] = '\0';
+  close(pfd[0]);
+
+  int status = -1;
+  if (wait(&status) < 0 || status != 0)
+    return -1;
+  return total;
+}
+
+// Kiểm thử đồng thời & nhất quán (Task 01 - Week 7):
+// Nhiều tiến trình fork/exec/sbrk/exit liên tục trong khi ls và cat /proc chạy.
+void
+test_concurrency_consistency(void)
+{
+  // Phần 1: Bão fork/exit song song với thực thi lệnh `ls /proc` và `cat /proc/*`
+  int storm_pids[3];
+  int storm_ok = 1;
+  for (int w = 0; w < 3; w++) {
+    int pid = fork();
+    if (pid < 0) {
+      storm_ok = 0;
+      storm_pids[w] = -1;
+      break;
+    }
+    if (pid == 0) {
+      for (int iter = 0; iter < 25; iter++) {
+        int cpid = fork();
+        if (cpid == 0) {
+          sbrk(4096);
+          exit(0);
+        } else if (cpid > 0) {
+          wait(0);
+        }
+      }
+      exit(0);
+    }
+    storm_pids[w] = pid;
+  }
+
+  int cli_ok = storm_ok;
+  char out[1024];
+  for (int round = 0; round < 6 && cli_ok; round++) {
+    char *ls_argv[] = {"ls", "/proc", 0};
+    if (run_cmd_capture("ls", ls_argv, out, sizeof(out)) <= 0 ||
+        !contains_substr(out, "uptime") || !contains_substr(out, "meminfo") ||
+        !contains_substr(out, "1")) {
+      cli_ok = 0;
+      break;
+    }
+
+    char *cat_up[] = {"cat", "/proc/uptime", 0};
+    if (run_cmd_capture("cat", cat_up, out, sizeof(out)) <= 0 || out[0] < '0' ||
+        out[0] > '9') {
+      cli_ok = 0;
+      break;
+    }
+
+    char *cat_mem[] = {"cat", "/proc/meminfo", 0};
+    if (run_cmd_capture("cat", cat_mem, out, sizeof(out)) <= 0 ||
+        !contains_substr(out, "MemTotal:") ||
+        !contains_substr(out, "MemFree:")) {
+      cli_ok = 0;
+      break;
+    }
+
+    char *cat_procs[] = {"cat", "/proc/processes", 0};
+    if (run_cmd_capture("cat", cat_procs, out, sizeof(out)) <= 0 ||
+        !contains_substr(out, "PID STATE SIZE NAME")) {
+      cli_ok = 0;
+      break;
+    }
+  }
+
+  for (int w = 0; w < 3; w++) {
+    if (storm_pids[w] > 0) {
+      int st = -1;
+      if (wait(&st) < 0 || st != 0)
+        cli_ok = 0;
+    }
+  }
+  assert_test(cli_ok, "Dong thoi ls /proc va cat /proc khi fork/exit lien tuc");
+
+  // Phần 2: Bão fork/exec/exit song song với readdir + đọc status/maps/nice trên SMP
+  int mypid = getpid();
+  char mypid_str[16];
+  pid_to_str(mypid, mypid_str);
+
+  int exec_storm[3];
+  int cons_ok = 1;
+  for (int w = 0; w < 3; w++) {
+    int pid = fork();
+    if (pid < 0) {
+      cons_ok = 0;
+      exec_storm[w] = -1;
+      break;
+    }
+    if (pid == 0) {
+      for (int iter = 0; iter < 15; iter++) {
+        int cpid = fork();
+        if (cpid == 0) {
+          int sink[2];
+          if (pipe(sink) == 0) {
+            close(1);
+            dup(sink[1]);
+            close(sink[0]);
+            close(sink[1]);
+          }
+          char *echo_argv[] = {"echo", "ok", 0};
+          exec("echo", echo_argv);
+          exit(1);
+        } else if (cpid > 0) {
+          wait(0);
+        }
+      }
+      exit(0);
+    }
+    exec_storm[w] = pid;
+  }
+
+  int readers[2];
+  for (int r = 0; r < 2; r++) {
+    int rpid = fork();
+    if (rpid < 0) {
+      cons_ok = 0;
+      readers[r] = -1;
+      break;
+    }
+    if (rpid == 0) {
+      int ok = 1;
+      for (int pass = 0; pass < 15 && ok; pass++) {
+        int fd = open("/proc", O_RDONLY);
+        if (fd < 0) {
+          ok = 0;
+          break;
+        }
+        struct dirent de;
+        int has_dot = 0, has_dotdot = 0, has_up = 0, has_mem = 0, has_p1 = 0,
+            has_self = 0;
+        while (read(fd, &de, sizeof(de)) == sizeof(de)) {
+          if (de.inum == 0)
+            continue;
+          char name[DIRSIZ + 1];
+          memmove(name, de.name, DIRSIZ);
+          name[DIRSIZ] = '\0';
+          if (!is_valid_proc_entry(name)) {
+            ok = 0;
+            break;
+          }
+          if (strcmp(name, ".") == 0)
+            has_dot = 1;
+          else if (strcmp(name, "..") == 0)
+            has_dotdot = 1;
+          else if (strcmp(name, "uptime") == 0)
+            has_up = 1;
+          else if (strcmp(name, "meminfo") == 0)
+            has_mem = 1;
+          else if (strcmp(name, "1") == 0)
+            has_p1 = 1;
+          else if (strcmp(name, mypid_str) == 0)
+            has_self = 1;
+
+          if (is_all_digits_str(name)) {
+            int p = atoi(name);
+            char path[64];
+            char buf[256];
+
+            build_proc_entry_path(p, "status", path);
+            int sfd = open(path, O_RDONLY);
+            if (sfd >= 0) {
+              int n = read(sfd, buf, sizeof(buf) - 1);
+              close(sfd);
+              if (n > 0) {
+                buf[n] = '\0';
+                if (!contains_substr(buf, "Pid:"))
+                  ok = 0;
+              }
+            }
+
+            build_proc_entry_path(p, "maps", path);
+            int mfd = open(path, O_RDONLY);
+            if (mfd >= 0) {
+              int n = read(mfd, buf, sizeof(buf) - 1);
+              close(mfd);
+              if (n > 0) {
+                buf[n] = '\0';
+                if (!contains_substr(buf, "0x"))
+                  ok = 0;
+              }
+            }
+
+            build_proc_entry_path(p, "nice", path);
+            int nfd = open(path, O_RDONLY);
+            if (nfd >= 0) {
+              int n = read(nfd, buf, sizeof(buf) - 1);
+              close(nfd);
+              if (n > 0) {
+                buf[n] = '\0';
+                if (buf[0] != '-' && (buf[0] < '0' || buf[0] > '9'))
+                  ok = 0;
+              }
+            }
+          }
+        }
+        close(fd);
+        if (!has_dot || !has_dotdot || !has_up || !has_mem || !has_p1 ||
+            !has_self) {
+          ok = 0;
+        }
+      }
+      exit(ok ? 0 : 1);
+    }
+    readers[r] = rpid;
+  }
+
+  for (int r = 0; r < 2; r++) {
+    if (readers[r] > 0) {
+      int st = -1;
+      if (wait(&st) < 0 || st != 0)
+        cons_ok = 0;
+    }
+  }
+  for (int w = 0; w < 3; w++) {
+    if (exec_storm[w] > 0) {
+      int st = -1;
+      if (wait(&st) < 0 || st != 0)
+        cons_ok = 0;
+    }
+  }
+  assert_test(
+    cons_ok,
+    "Nhat quan /proc (readdir, status, maps, nice) khi fork/exec/exit SMP");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -736,6 +1034,7 @@ main(int argc, char *argv[])
   test_proc_maps();
   test_proc_rtime();
   test_proc_nice();
+  test_concurrency_consistency();
   printf("=======================================\n");
   exit(0);
 }
