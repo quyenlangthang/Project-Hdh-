@@ -265,18 +265,22 @@ growproc(int n)
   uint64 sz;
   struct proc *p = myproc();
 
+  acquire(&p->lock);
   sz = p->sz;
   if (n > 0) {
     if (sz + n > TRAPFRAME) {
+      release(&p->lock);
       return -1;
     }
     if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+      release(&p->lock);
       return -1;
     }
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+  release(&p->lock);
   return 0;
 }
 

@@ -97,6 +97,8 @@ endif
 
 LDFLAGS = -m elf64lriscv -z max-page-size=4096
 
+all: $K/kernel fs.img
+
 $K/kernel: $(OBJS) $K/kernel.ld
 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
 	$(OBJDUMP) -S $K/kernel > $K/kernel.asm
@@ -211,6 +213,9 @@ check-qemu-version:
 		exit 1; \
 	fi
 
-.PHONY: fmt
+.PHONY: all test fmt
+test: check-qemu-version $K/kernel fs.img
+	python3 test-project.py
+
 fmt:
 	clang-format -i $(wildcard kernel/*.[ch] user/*.[ch] mkfs/*.c)

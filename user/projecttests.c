@@ -562,6 +562,261 @@ test_procfs_suite(void)
   pause(2);
   int t2 = uptime();
   check(t2 >= t1, "Sys: uptime() advances monotonically");
+
+  // 29. Ghi va doc /proc/<pid>/nice + tu choi gia tri ngoai bien (-20..19)
+  int ok29 = 0;
+  build_proc_path(path, mypid, "/nice");
+  fd = open(path, O_WRONLY | O_CREATE | O_TRUNC);
+  if (fd >= 0) {
+    if (write(fd, "-12\n", 4) == 4)
+      ok29 = 1;
+    close(fd);
+  }
+  fd = open(path, O_RDONLY);
+  if (fd >= 0) {
+    int n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      ok29 = ok29 && contains_str(buf, "-12");
+    } else {
+      ok29 = 0;
+    }
+  } else {
+    ok29 = 0;
+  }
+  fd = open(path, O_WRONLY);
+  if (fd >= 0) {
+    if (write(fd, "25\n", 3) >= 0 || write(fd, "-25\n", 4) >= 0 ||
+        write(fd, "bad\n", 4) >= 0)
+      ok29 = 0;
+    close(fd);
+  }
+  fd = open(path, O_WRONLY);
+  if (fd >= 0) {
+    write(fd, "0\n", 2);
+    close(fd);
+  }
+  check(ok29, "ProcFS: writable /proc/<pid>/nice validates range (-20..19)");
+
+  // 30. Kiem tra truong Rtime va CpuTime trong /proc/<pid>/status tang khi chay CPU
+  build_proc_path(path, mypid, "/status");
+  int rt0 = -1, rt1 = -1;
+  fd = open(path, O_RDONLY);
+  if (fd >= 0) {
+    int n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      rt0 = parse_meminfo_val(buf, "Rtime:\t");
+    }
+  }
+  volatile uint64 burn = 0;
+  int start_t = uptime();
+  while (uptime() - start_t < 5)
+    burn++;
+  (void)burn;
+  fd = open(path, O_RDONLY);
+  if (fd >= 0) {
+    int n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      rt1 = parse_meminfo_val(buf, "Rtime:\t");
+    }
+  }
+  check(rt0 >= 0 && rt1 > rt0, "ProcFS: Rtime in status advances under load");
+
+  // 31. Chay ps va top trong tien trinh con va kiem tra ket qua
+  int ok31 = 0;
+  char cmd_out[1024];
+  int pfd[2];
+  if (pipe(pfd) == 0) {
+    int cpid = fork();
+    if (cpid == 0) {
+      close(pfd[0]);
+      close(1);
+      dup(pfd[1]);
+      close(pfd[1]);
+      char *argv[] = {"ps", 0};
+      exec("ps", argv);
+      exit(1);
+    }
+    close(pfd[1]);
+    int tot = 0;
+    while (tot < (int)sizeof(cmd_out) - 1) {
+      int n = read(pfd[0], cmd_out + tot, sizeof(cmd_out) - 1 - tot);
+      if (n <= 0)
+        break;
+      tot += n;
+    }
+    cmd_out[tot] = '\0';
+    close(pfd[0]);
+    int wst = -1;
+    wait(&wst);
+    if (wst == 0 && tot > 0) {
+      ok31 = contains_str(cmd_out, "PID") && contains_str(cmd_out, "init");
+    }
+  }
+  if (ok31 && pipe(pfd) == 0) {
+    int cpid = fork();
+    if (cpid == 0) {
+      close(pfd[0]);
+      close(1);
+      dup(pfd[1]);
+      close(pfd[1]);
+      char *argv[] = {"top", "1", "10", 0};
+      exec("top", argv);
+      exit(1);
+    }
+    close(pfd[1]);
+    int tot = 0;
+    while (tot < (int)sizeof(cmd_out) - 1) {
+      int n = read(pfd[0], cmd_out + tot, sizeof(cmd_out) - 1 - tot);
+      if (n <= 0)
+        break;
+      tot += n;
+    }
+    cmd_out[tot] = '\0';
+    close(pfd[0]);
+    int wst = -1;
+    wait(&wst);
+    if (wst == 0 && tot > 0) {
+      ok31 = contains_str(cmd_out, "XV6 TOP") &&
+             contains_str(cmd_out, "MemFree:") &&
+             contains_str(cmd_out, "CPU total:");
+    } else {
+      ok31 = 0;
+    }
+  } else {
+    ok31 = 0;
+  }
+  check(ok31, "Tools: ps and top execute cleanly via /proc");
+
+  // 32. Kiem tra an toan tai su dung slot PID khi fd van mo
+  int ok32 = 0;
+  int gfd[2];
+  if (pipe(gfd) == 0) {
+    int cpid = fork();
+    if (cpid == 0) {
+      close(gfd[1]);
+      char ch;
+      read(gfd[0], &ch, 1);
+      close(gfd[0]);
+      exit(0);
+    }
+    if (cpid > 0) {
+      close(gfd[0]);
+      build_proc_path(path, cpid, "/status");
+      int sfd = open(path, O_RDONLY);
+      build_proc_path(path, cpid, "/maps");
+      int mfd = open(path, O_RDONLY);
+      write(gfd[1], "x", 1);
+      close(gfd[1]);
+      wait(0);
+
+      int gfd2[2];
+      if (pipe(gfd2) == 0) {
+        int npid = fork();
+        if (npid == 0) {
+          close(gfd2[1]);
+          char ch;
+          read(gfd2[0], &ch, 1);
+          close(gfd2[0]);
+          exit(0);
+        }
+        if (npid > 0) {
+          close(gfd2[0]);
+          char tbuf[32];
+          int rs = (sfd >= 0) ? read(sfd, tbuf, sizeof(tbuf)) : -1;
+          int rm = (mfd >= 0) ? read(mfd, tbuf, sizeof(tbuf)) : -1;
+          ok32 = (sfd >= 0 && mfd >= 0 && rs == 0 && rm == 0);
+          write(gfd2[1], "y", 1);
+          close(gfd2[1]);
+          wait(0);
+        }
+      }
+      if (sfd >= 0)
+        close(sfd);
+      if (mfd >= 0)
+        close(mfd);
+    }
+  }
+  check(ok32, "ProcFS: stale fd returns EOF after process exit & slot reuse");
+
+  // 33. Stress dong thoi fork/exec/sbrk/exit trong khi doc /proc/<pid>/status & maps
+  int ok33 = 1;
+  int workers[2];
+  for (int w = 0; w < 2; w++) {
+    int wpid = fork();
+    if (wpid < 0) {
+      ok33 = 0;
+      workers[w] = -1;
+      break;
+    }
+    if (wpid == 0) {
+      for (int i = 0; i < 15; i++) {
+        int spid = fork();
+        if (spid == 0) {
+          sbrk(4096);
+          char *argv[] = {"echo", "ok", 0};
+          int sink[2];
+          if (pipe(sink) == 0) {
+            close(1);
+            dup(sink[1]);
+            close(sink[0]);
+            close(sink[1]);
+          }
+          exec("echo", argv);
+          exit(1);
+        } else if (spid > 0) {
+          wait(0);
+        }
+      }
+      exit(0);
+    }
+    workers[w] = wpid;
+  }
+  for (int pass = 0; pass < 12 && ok33; pass++) {
+    int dfd = open("/proc", O_RDONLY);
+    if (dfd < 0) {
+      ok33 = 0;
+      break;
+    }
+    struct dirent de;
+    while (read(dfd, &de, sizeof(de)) == sizeof(de)) {
+      if (de.inum == 0)
+        continue;
+      char dname[DIRSIZ + 1];
+      memmove(dname, de.name, DIRSIZ);
+      dname[DIRSIZ] = '\0';
+      if (dname[0] >= '1' && dname[0] <= '9') {
+        int dp = atoi(dname);
+        build_proc_path(path, dp, "/maps");
+        int mf = open(path, O_RDONLY);
+        if (mf >= 0) {
+          read(mf, buf, sizeof(buf) - 1);
+          close(mf);
+        }
+        build_proc_path(path, dp, "/status");
+        int sf = open(path, O_RDONLY);
+        if (sf >= 0) {
+          read(sf, buf, sizeof(buf) - 1);
+          close(sf);
+        }
+      }
+    }
+    close(dfd);
+  }
+  for (int w = 0; w < 2; w++) {
+    if (workers[w] > 0) {
+      int wst = -1;
+      if (wait(&wst) < 0 || wst != 0)
+        ok33 = 0;
+    }
+  }
+  check(ok33,
+        "ProcFS: concurrent fork/exec/sbrk/exit with maps & status reads");
 }
 
 int

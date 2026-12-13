@@ -5,7 +5,6 @@ struct file;
 struct inode;
 struct pipe;
 struct proc;
-struct procinfo;
 struct spinlock;
 struct sleeplock;
 struct stat;
@@ -66,7 +65,6 @@ int             procfs_read(struct inode*, int, uint64, uint, uint);
 int             procfs_write(struct inode*, int, uint64, uint, uint);
 int             procfs_is_writable(struct inode*);
 struct inode*   procfs_lookup(char*);
-int             procfs_is_path(char*);
 int             procfs_read_processes(int, uint64, uint, uint);
 
 // kalloc.c
@@ -116,8 +114,6 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
-int             procinfo_get(int, struct procinfo*);
-int             procinfo_pids(int*, int);
 int             proc_active_cpu_count(void);
 void            proc_mark_cpu_online(void);
 const char*     procstate_name(enum procstate);

@@ -47,6 +47,23 @@ https://github.com/riscv/riscv-gnu-toolchain, and qemu compiled for
 riscv64-softmmu.  Once they are installed, and in your shell
 search path, you can run "make qemu".
 
+PROCFS, PS, TOP AND AUTOMATED TESTS
+
+Build kernel and user-space image with:
+  make
+
+Run automated project tests (projecttests and procfs_test on CPUS=1 and CPUS=4):
+  make test
+
+Inside xv6 (via "make qemu"), you can inspect /proc and run user tools:
+  ls /proc
+  cat /proc/1/maps
+  cat /proc/1/status
+  cat /proc/meminfo
+  cat /proc/uptime
+  ps
+  top
+
 PROCFS LATENCY BENCHMARK
 
 Run "make qemu CPUS=3", then execute "proc_bench" at the xv6 shell prompt.

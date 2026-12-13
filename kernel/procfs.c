@@ -20,6 +20,13 @@
 #define PROCFS_MAPS_BASE      9300
 #define PROCFS_NICE_BASE      9400
 
+// Mã hóa PID vào dev của inode ảo theo tiến trình để tránh đọc/ghi nhầm
+// khi slot trong mảng proc[] bị tái sử dụng cho PID khác trong lúc fd đang mở.
+#define PROCFS_PID_DEV_FLAG  0x80000000U
+#define PROCFS_PID_DEV(pid)  (PROCFS_PID_DEV_FLAG | (uint)(pid))
+#define PROCFS_IS_PID_DEV(d) (((d) & PROCFS_PID_DEV_FLAG) != 0)
+#define PROCFS_DEV_PID(d)    ((int)((d) & ~PROCFS_PID_DEV_FLAG))
+
 extern uint ticks;
 extern struct spinlock tickslock;
 extern struct proc proc[NPROC];
@@ -34,13 +41,10 @@ is_procfs_path(const char *path)
     return (strncmp(path, "/proc", 5) == 0 &&
             (path[5] == '\0' || path[5] == '/'));
   }
+  struct proc *p = myproc();
+  if (p == 0 || p->cwd == 0 || p->cwd->inum != ROOTINO)
+    return 0;
   return (strncmp(path, "proc", 4) == 0 && (path[4] == '\0' || path[4] == '/'));
-}
-
-int
-procfs_is_path(char *path)
-{
-  return is_procfs_path(path);
 }
 
 int
@@ -85,12 +89,6 @@ procfs_itoa(char *buf, uint64 n)
   }
   buf[j] = '\0';
   return j;
-}
-
-static int
-procfs_itoa64(char *buf, uint64 n)
-{
-  return procfs_itoa(buf, n);
 }
 
 static int
@@ -172,11 +170,36 @@ proc_find_idx_by_pid(int pid)
   return -1;
 }
 
-// Cấp phát & Khởi tạo Inode ảo trên RAM qua iget(ROOTDEV, virtual_inum)
-static struct inode *
-procfs_get_inode(uint inum)
+// Sao chép thành phần đường dẫn tiếp theo (tối đa DIRSIZ ký tự, luôn có '\0').
+// Trả về con trỏ tới phần còn lại, hoặc 0 nếu rỗng hoặc vượt quá DIRSIZ.
+static char *
+procfs_skipelem(char *path, char *name)
 {
-  struct inode *ip = iget(ROOTDEV, inum);
+  char *s;
+  int len;
+
+  while (*path == '/')
+    path++;
+  if (*path == 0)
+    return 0;
+  s = path;
+  while (*path != '/' && *path != 0)
+    path++;
+  len = path - s;
+  if (len > DIRSIZ)
+    return 0;
+  memmove(name, s, len);
+  name[len] = '\0';
+  while (*path == '/')
+    path++;
+  return path;
+}
+
+// Cấp phát & Khởi tạo Inode ảo trên RAM qua iget(dev, virtual_inum)
+static struct inode *
+procfs_get_inode(uint dev, uint inum)
+{
+  struct inode *ip = iget(dev, inum);
   if (ip == 0)
     return 0;
   ip->type = T_PROC;
@@ -190,48 +213,49 @@ procfs_get_inode(uint inum)
 struct inode *
 procfs_lookup(char *path)
 {
-  char name1[DIRSIZ];
-  char name2[DIRSIZ];
+  char name1[DIRSIZ + 1];
+  char name2[DIRSIZ + 1];
   char *p = path;
 
   // Bước 1: Lấy thành phần đầu tiên, bắt buộc phải là "proc"
-  p = skipelem(p, name1);
+  p = procfs_skipelem(p, name1);
   if (p == 0 || procfs_streq(name1, "proc") != 0)
     return 0;
 
   // Nếu đường dẫn dừng sau "proc" (e.g. "/proc", "proc", "/proc/")
   if (*p == '\0') {
-    return procfs_get_inode(PROCFS_ROOT_INUM);
+    return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
   }
 
   // Bước 2: Lấy thành phần thứ 2 (cấp 1)
-  p = skipelem(p, name1);
+  p = procfs_skipelem(p, name1);
   if (p == 0)
-    return procfs_get_inode(PROCFS_ROOT_INUM);
+    return 0;
 
   // Nếu kết thúc sau thành phần thứ 2 (e.g. "/proc/uptime", "/proc/1", "/proc/.")
   if (*p == '\0') {
     if (procfs_streq(name1, ".") == 0)
-      return procfs_get_inode(PROCFS_ROOT_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
     if (procfs_streq(name1, "..") == 0)
       return iget(ROOTDEV, ROOTINO);
     if (procfs_streq(name1, "uptime") == 0)
-      return procfs_get_inode(PROCFS_UPTIME_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_UPTIME_INUM);
     if (procfs_streq(name1, "meminfo") == 0)
-      return procfs_get_inode(PROCFS_MEMINFO_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_MEMINFO_INUM);
     if (procfs_streq(name1, "processes") == 0)
-      return procfs_get_inode(PROCFS_PROCESSES_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_PROCESSES_INUM);
     if (is_all_digits(name1)) {
       int pid = proc_atoi(name1);
       int idx = proc_find_idx_by_pid(pid);
       if (idx >= 0)
-        return procfs_get_inode(PROCFS_PROC_DIR_BASE + idx);
+        return procfs_get_inode(PROCFS_PID_DEV(pid),
+                                PROCFS_PROC_DIR_BASE + idx);
     }
     return 0;
   }
 
   // Bước 3: Lấy thành phần thứ 3 (cấp 2)
-  p = skipelem(p, name2);
+  p = procfs_skipelem(p, name2);
   if (p == 0)
     return 0;
 
@@ -247,20 +271,20 @@ procfs_lookup(char *path)
       return 0;
 
     if (procfs_streq(name2, ".") == 0)
-      return procfs_get_inode(PROCFS_PROC_DIR_BASE + idx);
+      return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_PROC_DIR_BASE + idx);
     if (procfs_streq(name2, "..") == 0)
-      return procfs_get_inode(PROCFS_ROOT_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
     if (procfs_streq(name2, "status") == 0)
-      return procfs_get_inode(PROCFS_STATUS_BASE + idx);
+      return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_STATUS_BASE + idx);
     if (procfs_streq(name2, "maps") == 0) {
       if (!procfs_proc_alive(idx, pid))
         return 0;
-      return procfs_get_inode(PROCFS_MAPS_BASE + idx);
+      return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_MAPS_BASE + idx);
     }
     if (procfs_streq(name2, "nice") == 0) {
       if (!procfs_proc_alive(idx, pid))
         return 0;
-      return procfs_get_inode(PROCFS_NICE_BASE + idx);
+      return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_NICE_BASE + idx);
     }
     return 0;
   }
@@ -268,20 +292,21 @@ procfs_lookup(char *path)
   // Nhánh B: Thành phần cấp 1 là "." (e.g. /proc/./uptime)
   if (procfs_streq(name1, ".") == 0) {
     if (procfs_streq(name2, ".") == 0)
-      return procfs_get_inode(PROCFS_ROOT_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
     if (procfs_streq(name2, "..") == 0)
       return iget(ROOTDEV, ROOTINO);
     if (procfs_streq(name2, "uptime") == 0)
-      return procfs_get_inode(PROCFS_UPTIME_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_UPTIME_INUM);
     if (procfs_streq(name2, "meminfo") == 0)
-      return procfs_get_inode(PROCFS_MEMINFO_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_MEMINFO_INUM);
     if (procfs_streq(name2, "processes") == 0)
-      return procfs_get_inode(PROCFS_PROCESSES_INUM);
+      return procfs_get_inode(ROOTDEV, PROCFS_PROCESSES_INUM);
     if (is_all_digits(name2)) {
       int pid = proc_atoi(name2);
       int idx = proc_find_idx_by_pid(pid);
       if (idx >= 0)
-        return procfs_get_inode(PROCFS_PROC_DIR_BASE + idx);
+        return procfs_get_inode(PROCFS_PID_DEV(pid),
+                                PROCFS_PROC_DIR_BASE + idx);
     }
     return 0;
   }
@@ -407,13 +432,14 @@ procfs_get_dirent_pid(int proc_idx, int idx, struct dirent *de)
 
 // Duyệt thư mục ảo /proc/<pid>
 static int
-procfs_readdir_pid(int proc_idx, int user_dst, uint64 dst, uint off, uint n)
+procfs_readdir_pid(int proc_idx, int expected_pid, int user_dst, uint64 dst,
+                   uint off, uint n)
 {
-  if (proc_idx < 0 || proc_idx >= NPROC)
+  if (proc_idx < 0 || proc_idx >= NPROC || expected_pid <= 0)
     return -1;
 
   acquire(&proc[proc_idx].lock);
-  if (proc[proc_idx].state == UNUSED) {
+  if (proc[proc_idx].state == UNUSED || proc[proc_idx].pid != expected_pid) {
     release(&proc[proc_idx].lock);
     return 0;
   }
@@ -458,7 +484,7 @@ procfs_read_uptime(int user_dst, uint64 dst, uint off, uint n)
   buf[len++] = '\n';
   memmove(buf + len, "CpuTime: ", 9);
   len += 9;
-  procfs_itoa64(number, r_time());
+  procfs_itoa(number, r_time());
   int digits = strlen(number);
   memmove(buf + len, number, digits);
   len += digits;
@@ -568,7 +594,7 @@ procfs_read_processes(int user_dst, uint64 dst, uint off, uint n)
       procfs_append(line, &len, sizeof(line), " ");
       procfs_append(line, &len, sizeof(line), procfs_state_name(p->state));
       procfs_append(line, &len, sizeof(line), " ");
-      procfs_itoa64(number, p->sz);
+      procfs_itoa(number, p->sz);
       procfs_append(line, &len, sizeof(line), number);
       procfs_append(line, &len, sizeof(line), " ");
       procfs_append(line, &len, sizeof(line), p->name);
@@ -593,21 +619,21 @@ procfs_read_processes(int user_dst, uint64 dst, uint off, uint n)
 
 // Đọc /proc/<pid>/status
 static int
-procfs_read_status(int idx, int user_dst, uint64 dst, uint off, uint n)
+procfs_read_status(int idx, int expected_pid, int user_dst, uint64 dst,
+                   uint off, uint n)
 {
-  if (idx < 0 || idx >= NPROC)
+  if (idx < 0 || idx >= NPROC || expected_pid <= 0)
     return -1;
 
   acquire(&proc[idx].lock);
-  if (proc[idx].state == UNUSED) {
+  if (proc[idx].state == UNUSED || proc[idx].pid != expected_pid) {
     release(&proc[idx].lock);
     return 0;
   }
-  int pid = proc[idx].pid;
   release(&proc[idx].lock);
 
   char buf[256];
-  int len = proc_get_status_str(pid, buf, sizeof(buf));
+  int len = proc_get_status_str(expected_pid, buf, sizeof(buf));
   if (len < 0)
     return 0;
 
@@ -626,9 +652,10 @@ procfs_read_status(int idx, int user_dst, uint64 dst, uint off, uint n)
 
 // Đọc /proc/<pid>/maps
 static int
-procfs_read_pid_maps(int idx, int user_dst, uint64 dst, uint off, uint n)
+procfs_read_pid_maps(int idx, int expected_pid, int user_dst, uint64 dst,
+                     uint off, uint n)
 {
-  if (idx < 0 || idx >= NPROC)
+  if (idx < 0 || idx >= NPROC || expected_pid <= 0)
     return -1;
 
   char *buf = kalloc();
@@ -637,7 +664,7 @@ procfs_read_pid_maps(int idx, int user_dst, uint64 dst, uint off, uint n)
 
   acquire(&proc[idx].lock);
   if (proc[idx].state == UNUSED || proc[idx].state == ZOMBIE ||
-      proc[idx].pagetable == 0) {
+      proc[idx].pid != expected_pid || proc[idx].pagetable == 0) {
     release(&proc[idx].lock);
     kfree(buf);
     return 0;
@@ -665,12 +692,6 @@ procfs_read_pid_maps(int idx, int user_dst, uint64 dst, uint off, uint n)
 }
 
 static int
-procfs_read_maps(int idx, int user_dst, uint64 dst, uint off, uint n)
-{
-  return procfs_read_pid_maps(idx, user_dst, dst, off, n);
-}
-
-static int
 procfs_is_ws(char c)
 {
   return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
@@ -678,13 +699,15 @@ procfs_is_ws(char c)
 
 // Đọc /proc/<pid>/nice
 static int
-procfs_read_pid_nice(int idx, int user_dst, uint64 dst, uint off, uint n)
+procfs_read_pid_nice(int idx, int expected_pid, int user_dst, uint64 dst,
+                     uint off, uint n)
 {
-  if (idx < 0 || idx >= NPROC)
+  if (idx < 0 || idx >= NPROC || expected_pid <= 0)
     return -1;
 
   acquire(&proc[idx].lock);
-  if (proc[idx].state == UNUSED || proc[idx].state == ZOMBIE) {
+  if (proc[idx].state == UNUSED || proc[idx].state == ZOMBIE ||
+      proc[idx].pid != expected_pid) {
     release(&proc[idx].lock);
     return 0;
   }
@@ -717,14 +740,15 @@ procfs_read_pid_nice(int idx, int user_dst, uint64 dst, uint off, uint n)
 
 // Ghi /proc/<pid>/nice (chấp nhận giá trị từ -20 đến 19)
 static int
-procfs_write_pid_nice(int idx, int user_src, uint64 src, uint off, uint n)
+procfs_write_pid_nice(int idx, int expected_pid, int user_src, uint64 src,
+                      uint off, uint n)
 {
   char kbuf[32];
   char *p;
   int neg = 0;
   int val = 0;
 
-  if (idx < 0 || idx >= NPROC)
+  if (idx < 0 || idx >= NPROC || expected_pid <= 0)
     return -1;
   if (n == 0)
     return off > 0 ? 0 : -1;
@@ -743,7 +767,8 @@ procfs_write_pid_nice(int idx, int user_src, uint64 src, uint off, uint n)
     if (off == 0)
       return -1;
     acquire(&proc[idx].lock);
-    int alive = (proc[idx].state != UNUSED && proc[idx].state != ZOMBIE);
+    int alive = (proc[idx].state != UNUSED && proc[idx].state != ZOMBIE &&
+                 proc[idx].pid == expected_pid);
     release(&proc[idx].lock);
     return alive ? (int)n : -1;
   }
@@ -775,7 +800,8 @@ procfs_write_pid_nice(int idx, int user_src, uint64 src, uint off, uint n)
     return -1;
 
   acquire(&proc[idx].lock);
-  if (proc[idx].state == UNUSED || proc[idx].state == ZOMBIE) {
+  if (proc[idx].state == UNUSED || proc[idx].state == ZOMBIE ||
+      proc[idx].pid != expected_pid) {
     release(&proc[idx].lock);
     return -1;
   }
@@ -790,6 +816,8 @@ procfs_write_pid_nice(int idx, int user_src, uint64 src, uint off, uint n)
 int
 procfs_read(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
 {
+  int expected_pid = PROCFS_IS_PID_DEV(ip->dev) ? PROCFS_DEV_PID(ip->dev) : 0;
+
   if (ip->inum == PROCFS_ROOT_INUM) {
     return procfs_readdir_root(user_dst, dst, off, n);
   }
@@ -805,19 +833,19 @@ procfs_read(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
   if (ip->inum >= PROCFS_PROC_DIR_BASE &&
       ip->inum < PROCFS_PROC_DIR_BASE + NPROC) {
     int idx = ip->inum - PROCFS_PROC_DIR_BASE;
-    return procfs_readdir_pid(idx, user_dst, dst, off, n);
+    return procfs_readdir_pid(idx, expected_pid, user_dst, dst, off, n);
   }
   if (ip->inum >= PROCFS_STATUS_BASE && ip->inum < PROCFS_STATUS_BASE + NPROC) {
     int idx = ip->inum - PROCFS_STATUS_BASE;
-    return procfs_read_status(idx, user_dst, dst, off, n);
+    return procfs_read_status(idx, expected_pid, user_dst, dst, off, n);
   }
   if (ip->inum >= PROCFS_MAPS_BASE && ip->inum < PROCFS_MAPS_BASE + NPROC) {
     int idx = ip->inum - PROCFS_MAPS_BASE;
-    return procfs_read_maps(idx, user_dst, dst, off, n);
+    return procfs_read_pid_maps(idx, expected_pid, user_dst, dst, off, n);
   }
   if (ip->inum >= PROCFS_NICE_BASE && ip->inum < PROCFS_NICE_BASE + NPROC) {
     int idx = ip->inum - PROCFS_NICE_BASE;
-    return procfs_read_pid_nice(idx, user_dst, dst, off, n);
+    return procfs_read_pid_nice(idx, expected_pid, user_dst, dst, off, n);
   }
   return -1;
 }
@@ -828,7 +856,8 @@ procfs_write(struct inode *ip, int user_src, uint64 src, uint off, uint n)
 {
   if (ip->inum >= PROCFS_NICE_BASE && ip->inum < PROCFS_NICE_BASE + NPROC) {
     int idx = ip->inum - PROCFS_NICE_BASE;
-    return procfs_write_pid_nice(idx, user_src, src, off, n);
+    int expected_pid = PROCFS_IS_PID_DEV(ip->dev) ? PROCFS_DEV_PID(ip->dev) : 0;
+    return procfs_write_pid_nice(idx, expected_pid, user_src, src, off, n);
   }
   return -1;
 }

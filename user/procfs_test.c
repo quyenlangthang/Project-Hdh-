@@ -4,12 +4,19 @@
 #include "kernel/fs.h"
 #include "user/user.h"
 
+static int total_tests = 0;
+static int passed_tests = 0;
+static int failed_tests = 0;
+
 void
 assert_test(int condition, char *test_name)
 {
+  total_tests++;
   if (condition) {
+    passed_tests++;
     printf("[PASS] %s\n", test_name);
   } else {
+    failed_tests++;
     printf("[FAIL] %s\n", test_name);
   }
 }
@@ -214,11 +221,11 @@ test_proc_maps(void)
   int bad_fd = open("/proc/99999/maps", O_RDONLY);
   if (bad_fd >= 0) {
     close(bad_fd);
-    printf("FAIL: /proc/99999/maps should not exist\n");
-    exit(1);
+    assert_test(0, "test_proc_maps");
+    return;
   }
 
-  printf("PASS: test_proc_maps\n");
+  assert_test(1, "test_proc_maps");
 }
 // Kiểm thử duyệt thư mục ảo
 void
@@ -1013,6 +1020,133 @@ test_concurrency_consistency(void)
     "Nhat quan /proc (readdir, status, maps, nice) khi fork/exec/exit SMP");
 }
 
+// Kiểm thử an toàn tái sử dụng slot PID khi fd đang mở và các đường dẫn biên
+void
+test_pid_reuse_and_edge_paths(void)
+{
+  // 1. Giữ fd mở tới /proc/<child>/status, maps, nice rồi cho con thoát và tái sử dụng slot
+  int gate[2];
+  int stale_ok = 0;
+  if (pipe(gate) == 0) {
+    int cpid = fork();
+    if (cpid == 0) {
+      close(gate[1]);
+      char ch;
+      read(gate[0], &ch, 1);
+      close(gate[0]);
+      exit(0);
+    }
+    if (cpid > 0) {
+      close(gate[0]);
+      char spath[64], mpath[64], npath[64];
+      build_proc_entry_path(cpid, "status", spath);
+      build_proc_entry_path(cpid, "maps", mpath);
+      build_proc_entry_path(cpid, "nice", npath);
+
+      int sfd = open(spath, O_RDONLY);
+      int mfd = open(mpath, O_RDONLY);
+      int nfd = open(npath, O_RDWR);
+
+      write(gate[1], "x", 1);
+      close(gate[1]);
+      wait(0);
+
+      // Tạo nhiều tiến trình mới để ép tái sử dụng slot trong proc[]
+      int p2[2];
+      if (pipe(p2) == 0) {
+        int npid = fork();
+        if (npid == 0) {
+          close(p2[1]);
+          char ch;
+          read(p2[0], &ch, 1);
+          close(p2[0]);
+          exit(0);
+        }
+        if (npid > 0) {
+          close(p2[0]);
+          char tmp[64];
+          int r_s = (sfd >= 0) ? read(sfd, tmp, sizeof(tmp)) : -1;
+          int r_m = (mfd >= 0) ? read(mfd, tmp, sizeof(tmp)) : -1;
+          int r_n = (nfd >= 0) ? read(nfd, tmp, sizeof(tmp)) : -1;
+          int w_n = (nfd >= 0) ? write(nfd, "5\n", 2) : 0;
+          stale_ok = (sfd >= 0 && mfd >= 0 && nfd >= 0 && r_s == 0 &&
+                      r_m == 0 && r_n == 0 && w_n < 0);
+          write(p2[1], "y", 1);
+          close(p2[1]);
+          wait(0);
+        }
+      }
+      if (sfd >= 0)
+        close(sfd);
+      if (mfd >= 0)
+        close(mfd);
+      if (nfd >= 0)
+        close(nfd);
+    }
+  }
+  assert_test(stale_ok,
+              "Khong doc/ghi nham PID moi khi tai su dung slot proc[]");
+
+  // 2. Từ chối thành phần đường dẫn dài quá DIRSIZ và đường dẫn tương đối trong subdir
+  int overlong_ok = (open("/proc/1234567890123456/status", O_RDONLY) < 0) &&
+                    (open("/proc/abcdefghijklmnop", O_RDONLY) < 0);
+  assert_test(overlong_ok, "Tu choi thanh phan duong dan dai qua DIRSIZ");
+
+  int rel_ok = 0;
+  if (mkdir("pt_subdir") == 0) {
+    int pid = fork();
+    if (pid == 0) {
+      if (chdir("pt_subdir") == 0) {
+        int bad_rel = open("proc/uptime", O_RDONLY);
+        int lfd = open("proc", O_CREATE | O_RDWR);
+        int w_ok = 0;
+        if (lfd >= 0) {
+          write(lfd, "local", 5);
+          close(lfd);
+          lfd = open("proc", O_RDONLY);
+          char lbuf[16];
+          int ln = (lfd >= 0) ? read(lfd, lbuf, sizeof(lbuf) - 1) : -1;
+          if (lfd >= 0)
+            close(lfd);
+          if (ln == 5) {
+            lbuf[5] = '\0';
+            w_ok = (strcmp(lbuf, "local") == 0);
+          }
+          unlink("proc");
+        }
+        exit((bad_rel < 0 && w_ok) ? 0 : 1);
+      }
+      exit(1);
+    }
+    int st = -1;
+    wait(&st);
+    unlink("pt_subdir");
+    rel_ok = (st == 0);
+  }
+  assert_test(rel_ok,
+              "Khong nham duong dan tuong doi 'proc' trong thu muc con");
+}
+
+// Kiểm thử tích hợp công cụ user-space ps và top
+void
+test_ps_and_top_tools(void)
+{
+  char out[1024];
+  char *ps_argv[] = {"ps", 0};
+  int n1 = run_cmd_capture("ps", ps_argv, out, sizeof(out));
+  int ps_ok =
+    (n1 > 0 && contains_substr(out, "PID") && contains_substr(out, "PPID") &&
+     contains_substr(out, "STATE") && contains_substr(out, "init"));
+  assert_test(ps_ok, "Cong cu ps hien thi dung bang tien trinh");
+
+  char *top_argv[] = {"top", "1", "10", 0};
+  int n2 = run_cmd_capture("top", top_argv, out, sizeof(out));
+  int top_ok =
+    (n2 > 0 && contains_substr(out, "XV6 TOP") &&
+     contains_substr(out, "MemFree:") && contains_substr(out, "CPU total:"));
+  assert_test(top_ok, "Cong cu top chay va hien thi CPU%/MemFree");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1035,6 +1169,11 @@ main(int argc, char *argv[])
   test_proc_rtime();
   test_proc_nice();
   test_concurrency_consistency();
+  test_pid_reuse_and_edge_paths();
+  test_ps_and_top_tools();
   printf("=======================================\n");
-  exit(0);
+  printf("Summary: %d/%d PASSED, %d FAILED\n", passed_tests, total_tests,
+         failed_tests);
+  printf("=======================================\n");
+  exit(failed_tests > 0 ? 1 : 0);
 }

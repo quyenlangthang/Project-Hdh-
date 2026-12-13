@@ -167,7 +167,7 @@ consoleintr(int c)
     }
 
     if (stopped_top) {
-      const char *restore = "\033[0m\033[?25h";
+      const char *restore = "\033[0m\033[?25h\033[?1049l";
       while (*restore)
         consputc(*restore++);
       consputc(c);
@@ -182,6 +182,7 @@ consoleintr(int c)
   {
     extern struct proc proc[NPROC];
     struct proc *p;
+    int stopped_top = 0;
 
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -189,8 +190,14 @@ consoleintr(int c)
         p->killed = 1;
         if (p->state == SLEEPING)
           p->state = RUNNABLE;
+        stopped_top = 1;
       }
       release(&p->lock);
+    }
+    if (stopped_top) {
+      const char *restore = "\033[0m\033[?25h\033[?1049l";
+      while (*restore)
+        consputc(*restore++);
     }
     consputc('^');
     consputc('C');

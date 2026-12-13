@@ -123,16 +123,20 @@ kexec(char *path, char **argv)
   // value, which goes in a0.
   p->trapframe->a1 = sp;
 
-  // Save program name for debugging.
+  // Save program name and commit to the user image under p->lock so
+  // concurrent /proc/<pid>/maps and status readers never see a freed
+  // pagetable or torn (name, pagetable, sz) state.
   for (last = s = path; *s; s++)
     if (*s == '/')
       last = s + 1;
-  safestrcpy(p->name, last, sizeof(p->name));
 
-  // Commit to the user image.
+  acquire(&p->lock);
+  safestrcpy(p->name, last, sizeof(p->name));
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
   p->sz = sz;
+  release(&p->lock);
+
   p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);

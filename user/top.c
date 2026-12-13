@@ -198,8 +198,6 @@ main(int argc, char *argv[])
   if (interval > 20)
     interval = 20;
 
-  printf("\033[?25l");
-
   printf("\033[?1049h\033[?25l");
 
   for (;;) {
