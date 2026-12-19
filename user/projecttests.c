@@ -817,6 +817,24 @@ test_procfs_suite(void)
   }
   check(ok33,
         "ProcFS: concurrent fork/exec/sbrk/exit with maps & status reads");
+
+  // 34. Tu choi PID tran so 32-bit, leading zero va chuan hoa '.' / '..'
+  int ok34 = (open("/proc/4294967297/status", O_RDONLY) < 0) &&
+             (open("/proc/2147483648/status", O_RDONLY) < 0) &&
+             (open("/proc/01/status", O_RDONLY) < 0) &&
+             (open("/proc/1/status/..", O_RDONLY) < 0);
+  int df1 = open("/proc/./1/nice", O_RDONLY);
+  int df2 = open("/proc/1/../uptime", O_RDONLY);
+  int df3 = open("/proc/../README", O_RDONLY);
+  if (df1 < 0 || df2 < 0 || df3 < 0)
+    ok34 = 0;
+  if (df1 >= 0)
+    close(df1);
+  if (df2 >= 0)
+    close(df2);
+  if (df3 >= 0)
+    close(df3);
+  check(ok34, "ProcFS: reject PID overflow/leading-0 and normalize ./..");
 }
 
 int

@@ -91,25 +91,22 @@ procfs_itoa(char *buf, uint64 n)
   return j;
 }
 
+// Phân tích PID nguyên dương chuẩn (không số 0 đứng đầu, không tràn int 32-bit).
+// Trả về PID > 0 nếu hợp lệ, ngược lại trả về -1.
 static int
-is_all_digits(const char *s)
-{
-  if (*s == 0)
-    return 0;
-  while (*s) {
-    if (*s < '0' || *s > '9')
-      return 0;
-    s++;
-  }
-  return 1;
-}
-
-static int
-proc_atoi(const char *s)
+proc_parse_pid(const char *s)
 {
   int n = 0;
-  while (*s >= '0' && *s <= '9') {
-    n = n * 10 + (*s - '0');
+
+  if (s == 0 || *s < '1' || *s > '9')
+    return -1;
+  while (*s) {
+    if (*s < '0' || *s > '9')
+      return -1;
+    int d = *s - '0';
+    if (n > 214748364 || (n == 214748364 && d > 7))
+      return -1;
+    n = n * 10 + d;
     s++;
   }
   return n;
@@ -209,79 +206,97 @@ procfs_get_inode(uint dev, uint inum)
   return ip;
 }
 
-// Phân giải chính xác cây thư mục ảo 2 cấp
+// Phân giải cây thư mục ảo /proc (chuẩn hóa '.' và '..', chống vượt cấp file lá).
 struct inode *
 procfs_lookup(char *path)
 {
-  char name1[DIRSIZ + 1];
-  char name2[DIRSIZ + 1];
+  enum { ST_DISK_ROOT = 0, ST_PROC = 1, ST_PID = 2 } state;
+  char name[DIRSIZ + 1];
   char *p = path;
+  int pid = -1;
+  int idx = -1;
 
-  // Bước 1: Lấy thành phần đầu tiên, bắt buộc phải là "proc"
-  p = procfs_skipelem(p, name1);
-  if (p == 0 || procfs_streq(name1, "proc") != 0)
+  // Bước 1: Thành phần đầu tiên bắt buộc phải là "proc"
+  p = procfs_skipelem(p, name);
+  if (p == 0 || procfs_streq(name, "proc") != 0)
     return 0;
+  state = ST_PROC;
 
-  // Nếu đường dẫn dừng sau "proc" (e.g. "/proc", "proc", "/proc/")
-  if (*p == '\0') {
-    return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
-  }
-
-  // Bước 2: Lấy thành phần thứ 2 (cấp 1)
-  p = procfs_skipelem(p, name1);
-  if (p == 0)
-    return 0;
-
-  // Nếu kết thúc sau thành phần thứ 2 (e.g. "/proc/uptime", "/proc/1", "/proc/.")
-  if (*p == '\0') {
-    if (procfs_streq(name1, ".") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
-    if (procfs_streq(name1, "..") == 0)
-      return iget(ROOTDEV, ROOTINO);
-    if (procfs_streq(name1, "uptime") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_UPTIME_INUM);
-    if (procfs_streq(name1, "meminfo") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_MEMINFO_INUM);
-    if (procfs_streq(name1, "processes") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_PROCESSES_INUM);
-    if (is_all_digits(name1)) {
-      int pid = proc_atoi(name1);
-      int idx = proc_find_idx_by_pid(pid);
-      if (idx >= 0)
-        return procfs_get_inode(PROCFS_PID_DEV(pid),
-                                PROCFS_PROC_DIR_BASE + idx);
-    }
-    return 0;
-  }
-
-  // Bước 3: Lấy thành phần thứ 3 (cấp 2)
-  p = procfs_skipelem(p, name2);
-  if (p == 0)
-    return 0;
-
-  // Nếu vẫn còn thành phần tiếp theo (vượt quá độ sâu 2 cấp của ProcFS)
-  if (*p != '\0')
-    return 0;
-
-  // Nhánh A: Thành phần cấp 1 là PID
-  if (is_all_digits(name1)) {
-    int pid = proc_atoi(name1);
-    int idx = proc_find_idx_by_pid(pid);
-    if (idx < 0)
+  while (*p != '\0') {
+    p = procfs_skipelem(p, name);
+    if (p == 0)
       return 0;
 
-    if (procfs_streq(name2, ".") == 0)
-      return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_PROC_DIR_BASE + idx);
-    if (procfs_streq(name2, "..") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
-    if (procfs_streq(name2, "status") == 0)
+    if (state == ST_DISK_ROOT) {
+      if (procfs_streq(name, ".") == 0 || procfs_streq(name, "..") == 0)
+        continue;
+      if (procfs_streq(name, "proc") == 0) {
+        state = ST_PROC;
+        continue;
+      }
+      int nlen = strlen(name);
+      int plen = strlen(p);
+      if (1 + nlen + (plen > 0 ? 1 + plen : 0) >= MAXPATH)
+        return 0;
+      char diskpath[MAXPATH];
+      int pos = 0;
+      diskpath[pos++] = '/';
+      memmove(diskpath + pos, name, nlen);
+      pos += nlen;
+      if (plen > 0) {
+        diskpath[pos++] = '/';
+        memmove(diskpath + pos, p, plen);
+        pos += plen;
+      }
+      diskpath[pos] = '\0';
+      return disk_namei(diskpath);
+    }
+
+    if (state == ST_PROC) {
+      if (procfs_streq(name, ".") == 0)
+        continue;
+      if (procfs_streq(name, "..") == 0) {
+        state = ST_DISK_ROOT;
+        continue;
+      }
+      if (procfs_streq(name, "uptime") == 0)
+        return (*p == '\0') ? procfs_get_inode(ROOTDEV, PROCFS_UPTIME_INUM) : 0;
+      if (procfs_streq(name, "meminfo") == 0)
+        return (*p == '\0') ? procfs_get_inode(ROOTDEV, PROCFS_MEMINFO_INUM)
+                            : 0;
+      if (procfs_streq(name, "processes") == 0)
+        return (*p == '\0') ? procfs_get_inode(ROOTDEV, PROCFS_PROCESSES_INUM)
+                            : 0;
+
+      pid = proc_parse_pid(name);
+      if (pid < 0)
+        return 0;
+      idx = proc_find_idx_by_pid(pid);
+      if (idx < 0)
+        return 0;
+      state = ST_PID;
+      continue;
+    }
+
+    // state == ST_PID
+    if (procfs_streq(name, ".") == 0)
+      continue;
+    if (procfs_streq(name, "..") == 0) {
+      state = ST_PROC;
+      pid = -1;
+      idx = -1;
+      continue;
+    }
+    if (*p != '\0')
+      return 0;
+    if (procfs_streq(name, "status") == 0)
       return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_STATUS_BASE + idx);
-    if (procfs_streq(name2, "maps") == 0) {
+    if (procfs_streq(name, "maps") == 0) {
       if (!procfs_proc_alive(idx, pid))
         return 0;
       return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_MAPS_BASE + idx);
     }
-    if (procfs_streq(name2, "nice") == 0) {
+    if (procfs_streq(name, "nice") == 0) {
       if (!procfs_proc_alive(idx, pid))
         return 0;
       return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_NICE_BASE + idx);
@@ -289,29 +304,11 @@ procfs_lookup(char *path)
     return 0;
   }
 
-  // Nhánh B: Thành phần cấp 1 là "." (e.g. /proc/./uptime)
-  if (procfs_streq(name1, ".") == 0) {
-    if (procfs_streq(name2, ".") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
-    if (procfs_streq(name2, "..") == 0)
-      return iget(ROOTDEV, ROOTINO);
-    if (procfs_streq(name2, "uptime") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_UPTIME_INUM);
-    if (procfs_streq(name2, "meminfo") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_MEMINFO_INUM);
-    if (procfs_streq(name2, "processes") == 0)
-      return procfs_get_inode(ROOTDEV, PROCFS_PROCESSES_INUM);
-    if (is_all_digits(name2)) {
-      int pid = proc_atoi(name2);
-      int idx = proc_find_idx_by_pid(pid);
-      if (idx >= 0)
-        return procfs_get_inode(PROCFS_PID_DEV(pid),
-                                PROCFS_PROC_DIR_BASE + idx);
-    }
-    return 0;
-  }
-
-  return 0;
+  if (state == ST_DISK_ROOT)
+    return iget(ROOTDEV, ROOTINO);
+  if (state == ST_PROC)
+    return procfs_get_inode(ROOTDEV, PROCFS_ROOT_INUM);
+  return procfs_get_inode(PROCFS_PID_DEV(pid), PROCFS_PROC_DIR_BASE + idx);
 }
 
 // Sinh từng dirent cho thư mục gốc /proc

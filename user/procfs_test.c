@@ -1125,6 +1125,45 @@ test_pid_reuse_and_edge_paths(void)
   }
   assert_test(rel_ok,
               "Khong nham duong dan tuong doi 'proc' trong thu muc con");
+
+  // 3. Từ chối PID tràn số 32-bit, số 0 đứng đầu và PID 0
+  int pid_ovf_ok = (open("/proc/4294967297/status", O_RDONLY) < 0) &&
+                   (open("/proc/2147483648/status", O_RDONLY) < 0) &&
+                   (open("/proc/01/status", O_RDONLY) < 0) &&
+                   (open("/proc/0/status", O_RDONLY) < 0);
+  assert_test(pid_ovf_ok, "Tu choi PID tran 32-bit, leading zero va PID 0");
+
+  // 4. Chuẩn hóa '.' và '..' trong /proc (và chặn '..' từ file thường)
+  int dot_ok = 1;
+  int f1 = open("/proc/./1/nice", O_RDONLY);
+  int f2 = open("/proc/1/../uptime", O_RDONLY);
+  int f3 = open("/proc/../README", O_RDONLY);
+  int f4 = open("/proc/1/status/..", O_RDONLY);
+  int f5 = open("/proc/1/../../proc/1/status", O_RDONLY);
+  if (f1 < 0 || f2 < 0 || f3 < 0 || f4 >= 0 || f5 < 0)
+    dot_ok = 0;
+  if (f1 >= 0)
+    close(f1);
+  if (f2 >= 0)
+    close(f2);
+  if (f3 >= 0)
+    close(f3);
+  if (f4 >= 0)
+    close(f4);
+  if (f5 >= 0)
+    close(f5);
+  char lsbuf[1024];
+  char *ls_p1[] = {"ls", "/proc/1/..", 0};
+  if (run_cmd_capture("ls", ls_p1, lsbuf, sizeof(lsbuf)) <= 0 ||
+      contains_substr(lsbuf, "cannot stat") ||
+      !contains_substr(lsbuf, "uptime"))
+    dot_ok = 0;
+  char *ls_root[] = {"ls", "/proc/..", 0};
+  if (run_cmd_capture("ls", ls_root, lsbuf, sizeof(lsbuf)) <= 0 ||
+      contains_substr(lsbuf, "cannot stat") ||
+      !contains_substr(lsbuf, "README"))
+    dot_ok = 0;
+  assert_test(dot_ok, "Chuan hoa duong dan '.' va '..' trong /proc");
 }
 
 // Kiểm thử tích hợp công cụ user-space ps và top
